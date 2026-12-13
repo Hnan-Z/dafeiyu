@@ -773,23 +773,27 @@ class WxAutoAdapter:
             # 这个循环），而全程日志里一行都没有。慢一次就把间隔退到 4 倍，免得连着重演。
             git_poll_sec = float(settings.AUTO_GIT_POLL_SEC)
             prev_tick = 0.0
+            _stage = "启动"
             while not self._stop_event.is_set():
                 time.sleep(1.0)
                 now_loop = time.time()
                 if prev_tick and (now_loop - prev_tick) > 8.0:
                     logger.warning(
-                        "⏰ 巡检循环被卡住 %.1f 秒（去抖、发送、定时任务都排在这后面）",
-                        now_loop - prev_tick,
+                        "⏰ 巡检循环被卡住 %.1f 秒（卡在「%s」这一段；去抖、发送、定时任务都排在后面）",
+                        now_loop - prev_tick, _stage,
                     )
                 prev_tick = now_loop
+                _stage = "0 语音投递"
                 self._deliver_ready_voices(wx)
 
+                _stage = "0 去抖队列"
                 # 0. 去抖队列：群里停顿够久就把挂起的 L2/L2.5 判定执行掉并发言（每秒一次）
                 try:
                     self._deliver_due_replies(wx, now_loop)
                 except Exception as exc:
                     logger.warning("去抖判定发送异常: %s", exc)
 
+                _stage = "0.5 冷场分享"
                 # 0.5 冷场找话题：后台线程搜好的分享取回来发送（搜索不阻塞这个 1 秒巡检）
                 try:
                     for t_group, t_resp in bot_core.poll_topic_share():
@@ -810,6 +814,7 @@ class WxAutoAdapter:
                 except Exception as exc:
                     logger.warning("冷场找话题发送异常: %s", exc)
 
+                _stage = "1 定时任务"
                 # 1. 每 15 秒检查到点的用户定时任务
                 if (now_loop - last_schedule_check) >= 15:
                     last_schedule_check = now_loop
@@ -837,6 +842,7 @@ class WxAutoAdapter:
                         except Exception as exc:
                             logger.warning("执行定时任务 #%s 异常: %s", task.get("id"), exc)
 
+                _stage = "2 自主冒泡"
                 # 2. 每 5 分钟检查自主冒泡 & 23:50 夜间四层记忆养护
                 if (now_loop - last_heartbeat) >= 300:
                     last_heartbeat = now_loop
@@ -874,6 +880,7 @@ class WxAutoAdapter:
                         except Exception as exc:
                             logger.warning("[%s] 自主冒泡发送异常: %s", group, exc)
 
+                _stage = "2.9 分支守护"
                 # 2.9 分支守护：有人在本地 checkout 了别的分支 → 按新分支的代码重启。
                 # 只提交了热加载文件（roles/judges/*.md）则不重启，否则夜间热调每提交一次
                 # 就要把机器人重启一遍。独立于 AUTO_GIT_UPDATE：那个管去远程拉更新，
@@ -924,6 +931,7 @@ class WxAutoAdapter:
                     except Exception as exc:
                         logger.warning("分支守护异常: %s", exc)
 
+                _stage = "3 远程检查"
                 # 3. 定期检测 GitHub 是否有新提交（推送即自动拉取 + 语法校验 + 重启）
                 if settings.AUTO_GIT_UPDATE and (now_loop - last_git_check) >= git_poll_sec:
                     last_git_check = now_loop
@@ -966,6 +974,7 @@ class WxAutoAdapter:
                     elif _spent_git < 10.0:
                         git_poll_sec = float(settings.AUTO_GIT_POLL_SEC)
 
+                _stage = "4 后台任务投递"
                 # 4. 每 5 秒检查并投递已完成的后台 DSH 任务结果
                 if (now_loop - last_dsh_check) >= 5:
                     last_dsh_check = now_loop
