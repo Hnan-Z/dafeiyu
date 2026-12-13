@@ -369,6 +369,10 @@ def _clean_share_text(text: str, max_chars: int) -> str:
         return ""
     body = _URL_RE.sub("", body)
     body = body.replace("**", "").replace("`", "").replace("##", "")
+    # 模型偶尔把「两条气泡」的写法 `||` 带进来（和群里回复同一套习惯）。
+    # 生活线分享是一条消息、不分气泡，原样发出去群里就会看到「凉的||一激灵」，
+    # 12-13 实测踩到一次。统一换成逗号再收一遍重复标点。
+    body = re.sub(r"\s*[|｜]+\s*", "，", body)
     body = re.sub(r"[ \t]*\n+[ \t]*", " ", body)
     body = _WS_RE.sub(" ", body)
     body = re.sub(r"\s*[，,]\s*[，,]+", "，", body)
@@ -603,7 +607,21 @@ def compose(brain, group_id: str, recent_lines: list[str], own_lines: list[str] 
 
     now = datetime.now()
     state = ensure_today(brain, now)
-    said_pool = list(own_lines or []) + list(recent_lines or [])
+    # 去重池 = 她今天在群里说过的原话 + 最近的群聊 + 最近两天的 L2 日记。
+    # 为什么要把日记并进来：日记是「她昨天怎么过的」的沉淀，但以前挑生活线只比对今天的群聊，
+    # 于是「昨天日记写了包饺子煮破」今天还能当全新的事再讲一遍，群里看着就是复读。
+    # （2026-12-13 加；memory 只在函数内导入，避免 daily_life ↔ brain 的循环导入）
+    diary_lines: list[str] = []
+    try:
+        import memory
+
+        diary_lines = [
+            str(d.get("内容") or "")
+            for d in memory.memory_store.read_recent_diaries(limit=2, group_id=group_id)
+        ]
+    except Exception as exc:  # noqa: BLE001 - 日记读不出来不该让整条生活线停摆
+        logger.warning("🗓️ 今日生活：读日记失败，本轮只按群聊去重: %s", exc)
+    said_pool = list(own_lines or []) + list(recent_lines or []) + [d for d in diary_lines if d]
     with _lock:
         cands = _pending(state, now)
         fresh: list[dict] = []
@@ -636,7 +654,7 @@ def compose(brain, group_id: str, recent_lines: list[str], own_lines: list[str] 
     max_chars = tuning.get_int("LIFE_MAX_CHARS", settings.LIFE_MAX_CHARS)
 
     def _write(twist: str = "") -> tuple[dict, str, str]:
-        result = brain.compose_life_share(event, when, recent_lines, twist_hint=twist)
+        result = brain.compose_life_share(event, when, recent_lines, twist_hint=twist, group_id=group_id)
         body = _clean_share_text(str(result.get("text") or ""), max_chars)
         subj = " ".join(str(result.get("topic") or "").split())[:16] or str(slot["title"])[:16]
         return result, body, subj

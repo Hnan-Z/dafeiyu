@@ -42,7 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from config import settings  # noqa: E402
 from memory import memory_store  # noqa: E402
-from pet_engine import pet_engine  # noqa: E402
+from pet_engine import apply_diary_mood, pet_engine  # noqa: E402
 from user_profiles import update_user_profiles  # noqa: E402
 
 
@@ -111,6 +111,12 @@ def cmd_write(args: argparse.Namespace) -> int:
             day=args.day,
         )
         print(("✅ " if wrote_diary else "⏭ ") + "L2 日记" + ("已写入" if wrote_diary else "未写入（重复或超上限）"))
+        if wrote_diary:
+            # 日记的心情顺手回写心情（±4，clamp [40,85]）：生活线→日记→心情才闭环。
+            # 只在真写入时调，重复/被闸门丢掉的那篇不该影响心情。
+            moved = apply_diary_mood(str(diary.get("mood") or ""), str(diary.get("content")), pet_engine)
+            if moved:
+                print(f"🎭 心情回写 {moved[0]} → {moved[1]}（按日记心情）")
     profile_count = 0
     if settings.ENABLE_USER_PROFILES:
         candidates = payload.get("profiles")

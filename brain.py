@@ -35,7 +35,7 @@ import l3_inject
 import metrics
 from memory import estimate_tokens, memory_store
 from persona_runtime import emotion_sm, slang_book
-from pet_engine import PetStatus, pet_engine
+from pet_engine import PetStatus, apply_diary_mood, pet_engine
 from roles.build_card import evolve_persona, interest_zone, load_card
 from safety_guard import assess_danger, stage_pending_action
 from scheduler import scheduler
@@ -2862,59 +2862,6 @@ class DaFeiYuBrain:
             logger.warning("兴趣判定异常: %s", exc)
             return ""
 
-    def generate_autonomous_bubble(self, status: PetStatus) -> BrainReply:
-        """生成定时作息（晚间安静）的主动冒泡发言。
-
-        「饿扁了催群友 /投喂」那条 2026-12-13 整体删了：她不再自己定时讨饭。
-        饱食度低只影响心情和表情包，不构成开口理由。
-        """
-        role_name, voice_hint, _tail_word = _persona_voice_profile()
-        if not settings.has_valid_api_key:
-            b = split_human_bubbles("鱼缸水好像该换了")
-            return BrainReply(text="\n".join(b), bubbles=b, mood="happy", tokens_used=0, used_vision=False)
-
-        # 2026-11-25 复盘：原来的写法直接教它「问大伙今晚干啥、开不开黑」，
-        # 落地就成了「都在干嘛呢」这种空问句，正是「冷场硬找话」本身。
-        # 现在只许说自己眼下的具体事，不掀新话题、不反问、不报假时间。
-        instruction = (
-            f"你是微信群里的「{settings.BOT_NAME}」（当前人设：{role_name}，{voice_hint}），"
-            f"现在是 {datetime.now().strftime('%H:%M')}，群里安静了一阵。"
-            f"请自己嘀咕一句眼下正在干的具体事（在吃什么、在弄什么、卡在哪一步都行），"
-            f"像随手发的一条微信，15~25 字，只发 1 句。"
-            f"严禁问「都在干嘛」「今晚怎么说」「有人吗」这类空问句，也别主动掀话题。"
-            f"末尾带 `[MOOD:happy]` 或 `[MOOD:sleepy]`。"
-        )
-
-        try:
-            resp = self._create(
-                [{"role": "user", "content": f"{instruction}\n{_CHAT_LANGUAGE}"}],
-                temperature=0.9,
-                max_tokens=140,
-            )
-            raw = (resp.choices[0].message.content or "").strip()
-            tokens_used = getattr(resp.usage, "total_tokens", 0) or 0
-            cleaned, mood, sticker_caption, sticker_request = self._parse_mood(raw, "happy")
-            # 兜底也不能是空问句（原来是「都在干嘛呢」）：宁可说一件死板的实事
-            b = finalize_bubbles(cleaned or "盯着鱼缸发了会儿呆", mood, has_image=bool(sticker_request))
-            return BrainReply(
-                text="\n".join(b),
-                bubbles=b,
-                mood=mood,
-                tokens_used=tokens_used,
-                used_vision=False,
-                sticker_caption=sticker_caption,
-                sticker_request=sticker_request,
-            )
-        except Exception:
-            b = split_human_bubbles("鱼缸水好像该换了")
-            return BrainReply(
-                text="\n".join(b),
-                bubbles=b,
-                mood="happy",
-                tokens_used=0,
-                used_vision=False,
-            )
-
     def build_daily_life_prompt(
         self,
         date_str: str,
@@ -3014,7 +2961,12 @@ class DaFeiYuBrain:
             return []
 
     def compose_life_share(
-        self, event: dict, when_label: str, recent_lines: list[str], twist_hint: str = ""
+        self,
+        event: dict,
+        when_label: str,
+        recent_lines: list[str],
+        twist_hint: str = "",
+        group_id: str = "",
     ) -> dict:
         """把「今天自己身上发生的一件小事」写成一句群聊话。
 
@@ -3024,12 +2976,22 @@ class DaFeiYuBrain:
 
         ``twist_hint``：这件事最近讲过了，要求换个插曲/角度重写（同一类日子可以再来，
         但具体的那个点不能重样）。空串就是正常写。
+
+        ``group_id``：用来取这个群最近两天的 L2 日记。日记是「她昨天怎么过的」的沉淀，
+        带上它，今天这件事要是前几天已经写过，她能自己换个角度，不至于「昨天日记写包饺子
+        煮破了，今天又讲一遍」。（2026-12-13 之前这条路径只有 load_card 前 900 字，没有日记）
         """
         if not settings.has_valid_api_key:
             return {}
         extra = tuning.judge_extra("life").strip()
         recent = "\n".join(recent_lines[-8:]) or "（最近没人说话）"
         detail = str(event.get("detail") or "").strip()
+        diary = (
+            memory_store.render_diary_context(group_id, purpose="life")
+            if settings.MEMORY_DIARY_INJECT
+            else ""
+        )
+
         twist_block = (
             f"【这条最近刚讲过】{twist_hint}\n"
             "同一类日子可以再发生，但这次要说出「哪儿不一样」：换了什么人、什么意外、什么时间点。\n"
@@ -3045,6 +3007,7 @@ class DaFeiYuBrain:
             + "\n"
             f"【你的人设（只学语气，别照抄句子）】\n{load_card()[:900]}\n"
             f"【最近群聊】（只用来避免驴唇不对马嘴，别接着聊）\n{recent}\n"
+            + (f"{diary}\n" if diary else "")
             + (f"【额外偏好】{extra}\n" if extra else "")
             + twist_block
             + "你想把这件事随口发到群里。要求：\n"
@@ -3279,12 +3242,30 @@ class DaFeiYuBrain:
                 mood, body = raw.split("|", 1)
             else:
                 mood, body = "摸鱼", raw
-            return memory_store.write_diary(
+            ok = memory_store.write_diary(
                 mood.strip()[:8], body.strip(), group_id=group_id, day=target_day
             )
+            if ok:
+                self._nudge_mood_from_diary(mood, body)
+            return ok
         except Exception as exc:
             logger.warning("生成 L2 每日日记失败: %s", exc)
             return False
+
+    def _nudge_mood_from_diary(self, mood: str, body: str) -> None:
+        """日记写完，把心情往日记的情绪上推一点（单次 ±4，结果 clamp 到 [40, 85]）。
+
+        「心情只由生活线和聊天内容决定」要闭环：生活线沉淀成日记，日记再回写心情，
+        第二天开口时的底色才是「她昨天过的日子」，而不是一个纯靠衰减的计数器。
+        判定与 clamp 在 `pet_engine.apply_diary_mood`（夜间脚本写日记也走同一份），
+        这里只负责把引擎实例递进去并打一行日志。
+        """
+        try:
+            moved = apply_diary_mood(mood, body, engine=pet_engine)
+            if moved:
+                logger.info("📔 日记心情回写：心情 %s → %s（「%s」）", moved[0], moved[1], mood.strip()[:8])
+        except Exception as exc:  # noqa: BLE001 - 回写失败不影响日记本身
+            logger.warning("📔 日记心情回写失败: %s", exc)
 
 
 brain = DaFeiYuBrain()

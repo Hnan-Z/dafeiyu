@@ -359,7 +359,7 @@ class DaFeiYuBotCore:
         # 并进这一轮再生成。和 _pending_trigger 的区别：那个定「要不要回」，这个定「什么时候回」。
         self._pending_replies: dict[str, dict] = {}
         self._pending_image_questions: dict[tuple[str, str], PendingImageQuestion] = {}
-        self._last_evening_bubble_date: dict[str, str] = {}
+        # 20:00 晚间冒泡 2026-12-13 已删除（连同 brain.generate_autonomous_bubble）
         # 夜间养护：日记按群算（每个群每天各写一条），巩固/备份全局每天只跑一次
         self._last_nightly_group_day: dict[str, str] = {}
         self._last_nightly_date: str = ""
@@ -3149,14 +3149,18 @@ class DaFeiYuBotCore:
     def check_autonomous_heartbeat(self, group_id: str) -> BotResponse | None:
         """
         后台定时巡检（建议每 5 分钟调用一次）：
-        1. 每天晚上 20:00 左右若群里安静超过 1.5 小时，自主问候冒泡 1 次
-        2. 夜间静默期（默认 23:00 ~ 08:00）绝对不打扰
+        1. 夜间养护 / L3 压缩 / 日报统计（到点各跑一次）
+        2. 定时实事播报（每日简报、周四喜加一）：到点抓取，不阻塞巡检
+        3. 今日生活线冒泡（由 `_maybe_start_topic_share` 自己判冷却与静默）
+        夜间静默期（默认 23:00 ~ 08:00）绝对不打扰。
 
-        2026-12-13：原来第 1 条「饱食度 <= 25 就冒泡催 /投喂」已删除，
-        她不再定时讨饭；饱食度低只影响心情和表情包，不构成开口理由。
+        2026-12-13 按用户要求删掉两条自发冒泡：
+        - 「饱食度 <= 25 就冒泡催 /投喂」：她不再定时讨饭，饱食度只影响心情和表情包；
+        - 「20:00 群里安静就问候一句」：这条既没人问、又最容易和当天生活线/日记打架
+          （12-08 20:00 冒泡说「刚把泡面盖子掀开」，20:20 生活线在剥橘子）。
+        现在她只有两种开口：别人叫她（含 @/追问/兴趣接话）与氛围补刀（要判该不该插）。
         """
         now = time.time()
-        dt = datetime.now()
         status = pet_engine.get_status()
         # 重启后内存基线是空的，先从聊天记录补回来，否则下面所有「安静多久」都从此刻重新算
         self._ensure_group_baselines(group_id, now)
@@ -3172,43 +3176,18 @@ class DaFeiYuBotCore:
         #     而且夜间任务改 .py 触发重启后还会重发一遍（12-02 00:03、00:24 连发两份）。
         self._maybe_write_daily_metrics()
 
-        if not settings.ENABLE_SCHEDULED_BUBBLE or self.is_quiet_hours():
+        if self.is_quiet_hours():
             return None
 
         # 1. 饿扁催饭：2026-12-13 按用户要求整体删除。
         #    她不会再自己冒出来喊「谁发个 /投喂 管顿白饭」——要饭吃这种事，
         #    得由群友主动喂，不该变成一个定时任务。饱食度低只影响心情/表情，不影响开口。
 
-        # 2. 晚间 20:00~20:59 活跃冒泡（每天最多 1 次，且群里至少安静 1.5 小时）        dt = datetime.now()
-        today = dt.strftime("%Y-%m-%d")
-        if dt.hour == 20 and self._last_evening_bubble_date.get(group_id) != today:
-            # 默认值不能给 0.0：重启后会被当成「安静了几十年」，一上线就发晚间问候
-            last_act = self._last_group_activity_ts.get(group_id) or now
-            if (now - last_act) >= 5400:
-                self._last_evening_bubble_date[group_id] = today
-                bubble = brain.generate_autonomous_bubble(status)
-                sticker = self._resolve_sticker(
-                    bubble.mood, bubble.sticker_request, bubble.sticker_caption or None, context=bubble.text
-                )
-                sticker_url = sticker_manager.to_web_url(sticker)
-                pet_engine.append_history(
-                    group_id=group_id,
-                    sender=settings.BOT_NAME,
-                    role="assistant",
-                    content=bubble.text,
-                    sticker_url=sticker_url,
-                )
-                # 同上：晚间问候之后不要马上又来一条「分享」
-                self._last_group_activity_ts[group_id] = now
-                self._last_topic_attempt_ts[group_id] = now
-                return BotResponse(
-                    should_reply=True,
-                    text=bubble.text,
-                    sticker_path=sticker,
-                    sticker_url=sticker_url,
-                    mood=bubble.mood,
-                    status=status,
-                )
+        # 2. 晚间 20:00 问候冒泡：同一天按用户要求删除。
+        #    它每天最多 1 次，但那一刻群里本来就安静、没人问她，说出来的事没有任何依据，
+        #    只能现编；编出来的「在吃泡面」和当天生活线写的「剥橘子」当场打架（12-08）。
+        #    要她自己开一句口，只留 3 的生活线冒泡——那条有 state/daily_life.json 兜着，
+        #    至少前后一致。`brain.generate_autonomous_bubble` 已无调用方，一并删掉。
 
         # 3. 定时实事播报（每日游戏/科技/AI 简报、每周四晚喜加一）：异步抓取，不阻塞巡检
         due_brief = practical_brief.due_scheduled_kind(group_id)

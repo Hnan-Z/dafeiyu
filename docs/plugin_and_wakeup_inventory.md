@@ -218,7 +218,7 @@ if image_path is None and not triggered:
 |---|---|---|
 | 夜间养护 | 23:45 之后，且当天未做 | 每群每天 1 次（实际只有第一个群生效，见 `:160`） |
 | ~~饥饿催饭~~ | 已删除（2026-12-13 用户要求） | 不再定时喊 `/投喂` |
-| 晚间问候 | `20:00~20:59` 且群内安静 ≥5400s | 每群每天 1 次 |
+| ~~晚间问候~~ | 已删除（2026-12-13 用户要求）；`generate_autonomous_bubble` 一并删除 | 不再定时冒泡 |
 | 外部定时任务 | `pop_due_tasks` 每 15s（仅 wxauto 循环） | 按任务定义 |
 
 静默时段 23:00~08:00 内，上述主动冒泡全部跳过。
@@ -277,7 +277,7 @@ if image_path is None and not triggered:
 | **W8** | 关掉 L3 主动冒泡 | `.env` 的 `ENABLE_PROACTIVE_CHIME=false` | 零代码改动即可生效 |
 | **W9** | 热力阈值 65 / 冷却 480 抽成配置 | `:849`、`:852` | 可调松紧 |
 | **W10** | 纯图自动锐评概率 0.35 → 0 或仅 @ 时 | `:725` | 不再随机吐槽图片 |
-| **W11** | 晚间问候独立开关（饥饿催饭已删除） | `:948` | 剩下一条主动冒泡 |
+| ~~W11~~ | 晚间问候开关：功能已删（2026-12-13），`ENABLE_SCHEDULED_BUBBLE` 读取点一并移除 | — | 无开关可留 |
 | **W12** | 4 层门各自做成 `ENABLE_*` 开关 | `config.py` + 上述各处 | 行为全交给 `.env` |
 
 ### 6.3 结构性选项（工作量大，但一劳永逸）
@@ -298,7 +298,7 @@ if image_path is None and not triggered:
 4. **改 L1 不会停掉 HeartFlow 累加**。热力在 `_maybe_proactive_chime_in` 里的 `record_group_pulse` 才累加，只要还有消息走到 L3 就会涨。
 5. **`/记住` 和 `remember_fact` 是两条路**：删工具不会阻止群友用 `/记住` 写 `source=owner` 的高权重记忆。
 6. **本机 Python 环境没有 `openai` 依赖**，改动后只能 `python -m py_compile` 做语法校验，跑不了真实对话回归。
-7. 唤醒变严后，`generate_autonomous_bubble`（L4）仍会在 20:00 主动说话 —— 如果目标是"彻底不主动开口"，L4 也要一起关。
+7. L4 的 20:00 主动冒泡已于 2026-12-13 删除（`generate_autonomous_bubble` 一并删）；要彻底不主动开口，只需关 `ENABLE_PROACTIVE_CHIME`（氛围补刀）与 `ENABLE_TOPIC_SHARE`（今日生活线）。
 
 ---
 
@@ -350,7 +350,7 @@ if image_path is None and not triggered:
 |---|---|---|
 | L2 代词判定 | `bot_core.py:746-752` | 文本含 `你/他/她/它/这鱼/小号/头像…` 且 ≥4 字，或 120s 粘性窗口内，仍会调模型判断是否接话 |
 | L3 主动冒泡 | `bot_core.py:843-891` | HeartFlow ≥65 + 冷却到，仍会调模型判断是否插嘴 |
-| L4 定时冒泡 | `bot_core.py:893-971` | 20:00 安静问候、23:45 养护照旧（饥饿催饭 12-13 已删） |
+| L4 定时任务 | `bot_core.py:893-971` | 只剩 23:45 养护、0 点压缩、定时简报（20:00 问候与饥饿催饭 12-13 已删） |
 | L5 纯图锐评 | `bot_core.py:725` | 未 @ 也有 35% 概率锐评纯图片 |
 | 私聊 / iLink / Web | 各适配器 | `force_trigger=True`，每条必回（符合预期） |
 

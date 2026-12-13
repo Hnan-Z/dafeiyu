@@ -18,6 +18,54 @@ logger = logging.getLogger("dafeiyu.pet")
 # 而「她今天心情怎么样」本该由生活线和聊天内容决定，不该由时间决定。
 _MOOD_BASELINE = 60
 
+# 日记心情词 → 心情值（2026-12-13）。日记的「心情」是模型自由写的，
+# 实测 20 条：心虚 2、嘴硬/不服气/憋屈/白等一场/没劲/被看穿/有点空/有点闷……各 1 条，
+# 没法精确查表。所以按键字归类：负面词 -4、正面词 +4、都不中 0（闭嘴比猜错强）。
+DIARY_MOOD_DOWN = (
+    "烦", "闷", "憋", "委屈", "心疼", "空", "没劲", "白等", "心虚", "嘴硬",
+    "不服", "自讨没趣", "看穿", "懵", "累", "难过", "气", "亏",
+)
+DIARY_MOOD_UP = ("开心", "轻松", "爽", "得意", "香", "撑", "满足", "暖", "好笑", "乐")
+
+# 日记回写心情的上下限：低于 40 会被 _infer_mood_tag 判成 sleepy（一整天的语气都变），
+# 高于 85 又会把心情顶死。一篇日记最多微调，不该决定一整天。
+DIARY_MOOD_FLOOR = 40
+DIARY_MOOD_CEIL = 85
+
+
+def diary_mood_delta(mood: str, body: str = "") -> int:
+    """按日记的心情词给一个 -4 / 0 / +4 的微调量（纯函数，方便单测）。
+
+    只看「心情词 + 正文」，负面词优先：日记里同时出现「开心」和「憋屈」时，
+    宁可当这天过得不顺——第二天语气收敛一点，比莫名亢奋安全。
+    """
+    text = f"{mood}{body}"
+    if any(w in text for w in DIARY_MOOD_DOWN):
+        return -4
+    if any(w in text for w in DIARY_MOOD_UP):
+        return 4
+    return 0
+
+
+def apply_diary_mood(
+    mood: str, body: str = "", engine: "PetEngine | None" = None
+) -> tuple[int, int] | None:
+    """日记写完把心情往它的情绪上推一点，返回 (旧心情, 新心情)；没变化返回 None。
+
+    `engine` 可注入（测试用假引擎）；不传就用模块里的单例。
+    """
+    eng = engine or pet_engine
+    delta = diary_mood_delta(mood, body)
+    if not delta:
+        return None
+    cur = int(eng.get_status().mood)
+    target = max(DIARY_MOOD_FLOOR, min(DIARY_MOOD_CEIL, cur + delta))
+    if target == cur:
+        return None
+    eng.nudge_mood(target - cur)
+    return cur, target
+
+
 _THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.I | re.S)
 _THINK_OPEN_RE = re.compile(r"<think\b[^>]*>", re.I)
 _THINK_ANY_RE = re.compile(r"</?(?:think|answer)\b[^>]*>", re.I)

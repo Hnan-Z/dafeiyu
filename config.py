@@ -165,7 +165,8 @@ class Settings:
     ENABLE_PROACTIVE_CHIME: bool = _parse_bool(os.getenv("ENABLE_PROACTIVE_CHIME"), True)
     PROACTIVE_MSG_THRESHOLD: int = int(os.getenv("PROACTIVE_MSG_THRESHOLD", "6"))
     PROACTIVE_COOLDOWN_SEC: int = int(os.getenv("PROACTIVE_COOLDOWN_SEC", "480"))
-    ENABLE_SCHEDULED_BUBBLE: bool = _parse_bool(os.getenv("ENABLE_SCHEDULED_BUBBLE"), True)
+    # ENABLE_SCHEDULED_BUBBLE（20:00 晚间冒泡总开关）2026-12-13 随该功能一起删除；
+    # 老 .env 里留着这个变量不会再被读到，不影响启动。
     # 每日游戏/科技/AI 精选简报 & 每周喜加一/史低（默认走 CodeBuddy 订阅额度，不可用时自动回退 DeepSeek）
     ENABLE_DAILY_BRIEF: bool = _parse_bool(os.getenv("ENABLE_DAILY_BRIEF"), True)
     DAILY_BRIEF_HOUR: int = int(os.getenv("DAILY_BRIEF_HOUR", "19"))

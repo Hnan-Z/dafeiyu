@@ -740,15 +740,27 @@ class FourLayerMemory:
             items = [d for d in items if d.get("时间", "")[:10] >= cutoff]
         return items[-limit:]
 
-    def render_diary_context(self, group_id: str = "", days: int = 3, max_chars: int = 120) -> str:
+    def render_diary_context(
+        self,
+        group_id: str = "",
+        days: int = 3,
+        max_chars: int = 120,
+        purpose: str = "chat",
+    ) -> str:
         """
-        把最近 1~2 条日记拼成一小块「心情底色」注入系统提示词。
+        把最近 1~2 条日记拼成一小块「心情底色」注入提示词。
 
         日记以前只被 /日记 命令读到，写完就躺在磁盘里从不进 prompt，等于白写。
         只取本群近几天、最多 2 条、每条截 52 字、合计 ≤120 字，并明确告诉她别复述。
-        （system 段命中缓存，实测这点开销基本为 0；关掉用 MEMORY_DIARY_INJECT=0）
+        （拼在最后一条 user 消息里，system 段命中缓存，这点开销基本为 0；关掉用 MEMORY_DIARY_INJECT=0）
         2026-11-26：条数/天数/字数/开关全部下沉到 data/tuning.json，夜间「记忆与人格」
         任务可以热调注入方式，不用改代码、不用重启。
+
+        ``purpose`` 只换「这几个字拿来干什么」的措辞，数据是同一份：
+        - ``chat``：正常回复，日记是心情底色，不许念；
+        - ``life``：生活线分享，今天要讲的这件事要是日记里写过了，就换个角度；
+        2026-12-13 起 20:00 晚间冒泡已删除，原来的 ``murmur`` 用法随之取消；
+        传别的值一律按 ``chat`` 处理，别让它因为拼错而静默丢日记。
         """
         if not tuning.get_int("DIARY_INJECT_ON", 1):
             return ""
@@ -759,7 +771,11 @@ class FourLayerMemory:
         diaries = self.read_recent_diaries(limit=max_items, group_id=group_id, days=days)
         if not diaries:
             return ""
-        lines = ["【你前两天写的日记（只作心情底色，别主动复述细节）】"]
+        headers = {
+            "chat": "【你前两天写的日记（只作心情底色，别主动复述细节）】",
+            "life": "【你这两天的日记（今天这件事要是写过了，就换个角度讲）】",
+        }
+        lines = [headers.get(purpose, headers["chat"])]
         total = len(lines[0])
         for d in diaries:
             line = f"- {d.get('时间', '')[5:10]} {d.get('心情', '平常')}：{d.get('内容', '')[:item_chars]}"
