@@ -767,9 +767,21 @@ class WxAutoAdapter:
             run_branch = gitmeta.branch(BASE_DIR)
             run_commit = gitmeta.commit(BASE_DIR)
             last_branch_check = time.time()
+            # 远程检查的超时退避：git fetch 在 GitHub 连不通时要磨满 60~80 秒，而且它跑在这个
+            # 1 秒巡检的同一个线程里 —— 连着几轮就把巡检拖成几分钟。2026-12-12 21:09~21:14
+            # 就是这样：群友问「必须一句话憋好久才说吗」，她 4.8 分钟后才接上（去抖队列排队等
+            # 这个循环），而全程日志里一行都没有。慢一次就把间隔退到 4 倍，免得连着重演。
+            git_poll_sec = float(settings.AUTO_GIT_POLL_SEC)
+            prev_tick = 0.0
             while not self._stop_event.is_set():
                 time.sleep(1.0)
                 now_loop = time.time()
+                if prev_tick and (now_loop - prev_tick) > 8.0:
+                    logger.warning(
+                        "⏰ 巡检循环被卡住 %.1f 秒（去抖、发送、定时任务都排在这后面）",
+                        now_loop - prev_tick,
+                    )
+                prev_tick = now_loop
                 self._deliver_ready_voices(wx)
 
                 # 0. 去抖队列：群里停顿够久就把挂起的 L2/L2.5 判定执行掉并发言（每秒一次）
@@ -913,8 +925,9 @@ class WxAutoAdapter:
                         logger.warning("分支守护异常: %s", exc)
 
                 # 3. 定期检测 GitHub 是否有新提交（推送即自动拉取 + 语法校验 + 重启）
-                if settings.AUTO_GIT_UPDATE and (now_loop - last_git_check) >= settings.AUTO_GIT_POLL_SEC:
+                if settings.AUTO_GIT_UPDATE and (now_loop - last_git_check) >= git_poll_sec:
                     last_git_check = now_loop
+                    _t_git = time.time()
                     try:
                         has_update, update_info = check_remote_update()
                         if has_update:
@@ -942,6 +955,16 @@ class WxAutoAdapter:
                                     )
                     except Exception as exc:
                         logger.warning("自动检测 Git 更新异常: %s", exc)
+                    # 这一趟花多久决定下一趟隔多久：连不上 GitHub 时别每 60 秒再赌一次
+                    _spent_git = time.time() - _t_git
+                    if _spent_git > 20.0:
+                        git_poll_sec = min(600.0, max(120.0, float(settings.AUTO_GIT_POLL_SEC) * 4))
+                        logger.warning(
+                            "🛰️ 远程检查这趟花了 %.0fs（GitHub 多半连不通），间隔退避到 %.0fs，别把 1 秒巡检拖住",
+                            _spent_git, git_poll_sec,
+                        )
+                    elif _spent_git < 10.0:
+                        git_poll_sec = float(settings.AUTO_GIT_POLL_SEC)
 
                 # 4. 每 5 秒检查并投递已完成的后台 DSH 任务结果
                 if (now_loop - last_dsh_check) >= 5:
