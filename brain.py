@@ -2728,35 +2728,28 @@ class DaFeiYuBrain:
             logger.warning("兴趣判定异常: %s", exc)
             return ""
 
-    def generate_autonomous_bubble(self, kind: str, status: PetStatus) -> BrainReply:
-        """生成定时作息 / 饿扁催饭的主动冒泡发言"""
-        role_name, voice_hint, tail_word = _persona_voice_profile()
-        if not settings.has_valid_api_key:
-            msg = (
-                f"饿扁了{tail_word}||谁发个 /投喂 管顿白饭"
-                if kind == "hungry"
-                else "鱼缸水好像该换了"
-            )
-            b = split_human_bubbles(msg)
-            return BrainReply(text="\n".join(b), bubbles=b, mood="hungry" if kind == "hungry" else "happy", tokens_used=0, used_vision=False)
+    def generate_autonomous_bubble(self, status: PetStatus) -> BrainReply:
+        """生成定时作息（晚间安静）的主动冒泡发言。
 
-        if kind == "hungry":
-            instruction = (
-                f"你是微信群里的「{settings.BOT_NAME}」（当前人设：{role_name}，{voice_hint}），现在饱食度只剩 {status.hunger}/100。"
-                f"请主动在群里发 1~2 句符合你人设的催饭发言，让群友发 `/投喂` 管顿饭，末尾带 `[MOOD:hungry]`。"
-            )
-        else:
-            # 2026-11-25 复盘：原来的写法直接教它「问大伙今晚干啥、开不开黑」，
-            # 落地就成了「都在干嘛呢」这种空问句，正是「冷场硬找话」本身。
-            # 现在只许说自己眼下的具体事，不掀新话题、不反问、不报假时间。
-            instruction = (
-                f"你是微信群里的「{settings.BOT_NAME}」（当前人设：{role_name}，{voice_hint}），"
-                f"现在是 {datetime.now().strftime('%H:%M')}，群里安静了一阵。"
-                f"请自己嘀咕一句眼下正在干的具体事（在吃什么、在弄什么、卡在哪一步都行），"
-                f"像随手发的一条微信，15~25 字，只发 1 句。"
-                f"严禁问「都在干嘛」「今晚怎么说」「有人吗」这类空问句，也别主动掀话题。"
-                f"末尾带 `[MOOD:happy]` 或 `[MOOD:sleepy]`。"
-            )
+        「饿扁了催群友 /投喂」那条 2026-12-13 整体删了：她不再自己定时讨饭。
+        饱食度低只影响心情和表情包，不构成开口理由。
+        """
+        role_name, voice_hint, _tail_word = _persona_voice_profile()
+        if not settings.has_valid_api_key:
+            b = split_human_bubbles("鱼缸水好像该换了")
+            return BrainReply(text="\n".join(b), bubbles=b, mood="happy", tokens_used=0, used_vision=False)
+
+        # 2026-11-25 复盘：原来的写法直接教它「问大伙今晚干啥、开不开黑」，
+        # 落地就成了「都在干嘛呢」这种空问句，正是「冷场硬找话」本身。
+        # 现在只许说自己眼下的具体事，不掀新话题、不反问、不报假时间。
+        instruction = (
+            f"你是微信群里的「{settings.BOT_NAME}」（当前人设：{role_name}，{voice_hint}），"
+            f"现在是 {datetime.now().strftime('%H:%M')}，群里安静了一阵。"
+            f"请自己嘀咕一句眼下正在干的具体事（在吃什么、在弄什么、卡在哪一步都行），"
+            f"像随手发的一条微信，15~25 字，只发 1 句。"
+            f"严禁问「都在干嘛」「今晚怎么说」「有人吗」这类空问句，也别主动掀话题。"
+            f"末尾带 `[MOOD:happy]` 或 `[MOOD:sleepy]`。"
+        )
 
         try:
             resp = self._create(
@@ -2766,9 +2759,7 @@ class DaFeiYuBrain:
             )
             raw = (resp.choices[0].message.content or "").strip()
             tokens_used = getattr(resp.usage, "total_tokens", 0) or 0
-            cleaned, mood, sticker_caption, sticker_request = self._parse_mood(
-                raw, "hungry" if kind == "hungry" else "happy"
-            )
+            cleaned, mood, sticker_caption, sticker_request = self._parse_mood(raw, "happy")
             # 兜底也不能是空问句（原来是「都在干嘛呢」）：宁可说一件死板的实事
             b = finalize_bubbles(cleaned or "盯着鱼缸发了会儿呆", mood, has_image=bool(sticker_request))
             return BrainReply(
@@ -2781,16 +2772,11 @@ class DaFeiYuBrain:
                 sticker_request=sticker_request,
             )
         except Exception:
-            fallback = (
-                f"饿扁了{tail_word}||谁发个 /投喂 救济一下"
-                if kind == "hungry"
-                else "鱼缸水好像该换了"
-            )
-            b = split_human_bubbles(fallback)
+            b = split_human_bubbles("鱼缸水好像该换了")
             return BrainReply(
                 text="\n".join(b),
                 bubbles=b,
-                mood="hungry" if kind == "hungry" else "happy",
+                mood="happy",
                 tokens_used=0,
                 used_vision=False,
             )
