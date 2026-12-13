@@ -1019,7 +1019,12 @@ L3_EVICT_BLOCK = 40
 SMART_THINKING_TIMEOUT_SEC = 15
 
 
-def _select_l3_history(recent_history: list[dict], sender: str, text: str) -> list[dict]:
+def _select_l3_history(
+    recent_history: list[dict],
+    sender: str,
+    text: str,
+    budget_tokens: int | None = None,
+) -> list[dict]:
     """
     决定这一轮把 L3 会话层的哪些消息塞给模型。
 
@@ -1048,7 +1053,7 @@ def _select_l3_history(recent_history: list[dict], sender: str, text: str) -> li
         limit = settings.L3_HISTORY_LIMIT
         return items[-limit:] if limit else []
 
-    budget = settings.L3_INJECT_MAX_TOKENS
+    budget = budget_tokens if budget_tokens else settings.L3_INJECT_MAX_TOKENS
     picked: list[tuple[int, int, dict]] = []
     used = 0
     hit_budget = False
@@ -1578,34 +1583,35 @@ class DaFeiYuBrain:
             logger.info("🗓️ 整轮都是生活线原文，改写也没成，这轮不说话")
         return out
 
-    def reply(
+    def _compose_dialog(
         self,
+        *,
         sender: str,
         text: str,
         status: PetStatus,
         user_affinity: dict,
         recent_history: list[dict],
-        image_path: Path | None = None,
         group_id: str = "",
-        image_sender: str = "",
-        interest_hint: str = "",
         bg_note: str = "",
         job_report: str = "",
-        image_only: bool = False,
-        vision_note: str = "",
-    ) -> BrainReply:
-        if not settings.has_valid_api_key:
-            if image_path is not None:
-                demo = f"还没填 DEEPSEEK_API_KEY 喵||填完就能给你看图锐评了"
-                b = split_human_bubbles(demo)
-                return BrainReply(text="\n".join(b), bubbles=b, mood="shocked", tokens_used=0, used_vision=True)
-            demo = f"离线演示模式喵||去 .env 填上 DEEPSEEK_API_KEY 就能聊了"
-            b = split_human_bubbles(demo)
-            return BrainReply(text="\n".join(b), bubbles=b, mood="happy", tokens_used=0, used_vision=False)
+        interest_hint: str = "",
+        l3_budget_tokens: int | None = None,
+    ) -> dict:
+        """组装「和平常回复完全一样」的上下文：system 人格卡 + L3 会话层 + 本轮动态块。
 
+        2026-12-13 抽成唯一入口。起因是热力补刀（chime_in）以前自己拼了 4 行 prompt：
+        身份一句 + 最近 8 条裸文本 + 语言约束 + 生成指令。没有人格卡、没有 L1、没有日记、
+        没有生活线、没有兴趣区、连她自己的话都标成 `[大肥鱼]:`（L2 判定里用的是 `[我]:`）。
+        同一天里她回答问题时像个角色，主动插嘴时像个只会接梗的机器人——两套上下文，
+        自然是两个人。以后所有开口路径都从这里取，别再各拼一套。
+
+        返回 dict：
+        - messages：system + L3（调用方接着往后面 append 本轮 user 消息）
+        - turn_context：时间/旧事/日记/黑话/情绪/生活线，拼在最后一条 user 消息前面
+        - life_note / l3_notes / file_excerpt：调用方按需判断（比如出口拦生活线照抄）
+        """
         # L1 识海按需召回 + 群黑话命中注入 + 情绪惯性状态机
         # （语境语感 RAG 已按需求下线，persona_rag.py 与语料文件保留未删）
-        role_name, voice_hint, tail_word = _persona_voice_profile()
         # 只用这句话本身去召回：把 sender 也拼进查询会让「这条记忆的 tags 里有这个人」
         # 变成命中条件，于是这个人以后说的每一句（哪怕只有一个「行」）都会把它召回。
         recalled = memory_store.render_context(text, group_id=group_id)
@@ -1673,16 +1679,85 @@ class DaFeiYuBrain:
         messages: list[dict] = [
             {"role": "system", "content": _build_system_prompt(status, sender, user_affinity)}
         ]
-
         # L3 会话层：默认注入整层历史（L3_INJECT_ALL=1），让大肥鱼能看到群里全部的来龙去脉。
         # 整层太长时按 L3_INJECT_MAX_TOKENS 从最旧的往前砍，绝不会撑爆上下文。
         # 这一层是四层里唯一可以丢的：超过 L3_CONTEXT_LIMIT_TOKENS 时由 bot_core._compress_l3 每天 0 点压缩。
-        for item in _select_l3_history(recent_history, sender, text):
+        for item in _select_l3_history(recent_history, sender, text, budget_tokens=l3_budget_tokens):
             role = "assistant" if item["role"] == "assistant" else "user"
             prefix = "" if role == "assistant" else f"[{item['sender']}]: "
             content = item["content"] or ("[发了一张图片]" if item.get("image_path") else "")
             if content:
                 messages.append({"role": role, "content": f"{prefix}{content}"})
+        return {
+            "messages": messages,
+            "turn_context": turn_context,
+            "life_note": life_note,
+            "l3_notes": l3_notes,
+            "file_excerpt": file_excerpt,
+        }
+
+    @staticmethod
+    def _attach_turn_context(messages: list[dict], turn_context: str) -> None:
+        """把本轮动态块挂到最后一条 user 消息最前面。
+
+        这样 system + 历史消息构成从头到尾都一致的前缀，DeepSeek 前缀缓存才能命中。
+        """
+        if not turn_context:
+            return
+        for msg in reversed(messages):
+            if msg.get("role") != "user":
+                continue
+            content = msg.get("content")
+            if isinstance(content, list):
+                msg["content"] = [{"type": "text", "text": turn_context}] + content
+            elif isinstance(content, str):
+                msg["content"] = turn_context + content
+            break
+
+    def reply(
+        self,
+        sender: str,
+        text: str,
+        status: PetStatus,
+        user_affinity: dict,
+        recent_history: list[dict],
+        image_path: Path | None = None,
+        group_id: str = "",
+        image_sender: str = "",
+        interest_hint: str = "",
+        bg_note: str = "",
+        job_report: str = "",
+        image_only: bool = False,
+        vision_note: str = "",
+    ) -> BrainReply:
+        if not settings.has_valid_api_key:
+            if image_path is not None:
+                demo = f"还没填 DEEPSEEK_API_KEY 喵||填完就能给你看图锐评了"
+                b = split_human_bubbles(demo)
+                return BrainReply(text="\n".join(b), bubbles=b, mood="shocked", tokens_used=0, used_vision=True)
+            demo = f"离线演示模式喵||去 .env 填上 DEEPSEEK_API_KEY 就能聊了"
+            b = split_human_bubbles(demo)
+            return BrainReply(text="\n".join(b), bubbles=b, mood="happy", tokens_used=0, used_vision=False)
+
+        # L1 识海按需召回 + 群黑话命中注入 + 情绪惯性状态机
+        # （语境语感 RAG 已按需求下线，persona_rag.py 与语料文件保留未删）
+        role_name, voice_hint, tail_word = _persona_voice_profile()
+        ctx = self._compose_dialog(
+            sender=sender,
+            text=text,
+            status=status,
+            user_affinity=user_affinity,
+            recent_history=recent_history,
+            group_id=group_id,
+            bg_note=bg_note,
+            job_report=job_report,
+            interest_hint=interest_hint,
+        )
+        messages: list[dict] = ctx["messages"]
+        turn_context: str = ctx["turn_context"]
+        # 出口拦生活线照抄要用：这一轮到底有没有把生活线摆给她看
+        life_note: str = ctx["life_note"]
+        file_excerpt: str = ctx["file_excerpt"]
 
         vision_summary = ""
         native_vision = False
@@ -1806,18 +1881,8 @@ class DaFeiYuBrain:
             model = settings.DEEPSEEK_CHAT_MODEL
             used_vision = False
 
-        # 把本轮动态块（时间/旧事/日记/黑话/情绪）挂到最后一条 user 消息最前面。
-        # 这样 system + 历史消息构成从头到尾都一致的前缀，DeepSeek 前缀缓存才能命中。
-        if turn_context:
-            for msg in reversed(messages):
-                if msg.get("role") != "user":
-                    continue
-                content = msg.get("content")
-                if isinstance(content, list):
-                    msg["content"] = [{"type": "text", "text": turn_context}] + content
-                elif isinstance(content, str):
-                    msg["content"] = turn_context + content
-                break
+        # 把本轮动态块（时间/旧事/日记/黑话/情绪/生活线）挂到最后一条 user 消息最前面。
+        self._attach_turn_context(messages, turn_context)
 
         used_search = bool(not used_vision and "pre_searched_block" in locals() and pre_searched_block)
         is_code_or_file_task = (not used_vision) and any(c in text.lower() for c in CODE_OR_FILE_CUES)
@@ -2289,48 +2354,113 @@ class DaFeiYuBrain:
                 hint = "刚卡了一下，你再说一遍？"
             return BrainReply(text=hint, bubbles=[hint], mood="sleepy", tokens_used=total_tokens, used_vision=used_vision)
 
-    def judge_and_chime_in(self, recent_history: list[dict], status: PetStatus) -> BrainReply | None:
-        """
-        自主潜水插嘴：阅读最近几条群聊，自行判断有没有乐子/槽点值得冒泡。
-        没有槽点就返回 None（继续潜水摸鱼）。
+    def chime_in(
+        self,
+        *,
+        status: PetStatus,
+        recent_history: list[dict] | None = None,
+        group_id: str = "",
+        sender: str = "",
+        text: str = "",
+        user_affinity: dict | None = None,
+    ) -> BrainReply | None:
+        """氛围热力达标时的「自己插一句」；判断该闭嘴就返回 None。
+
+        2026-12-13 重写。此前这里是独立的 4 行 prompt：身份一句 + 最近 8 条裸文本 +
+        语言约束 + 「有没有乐子」的提问。既没有人格卡/L1/日记/生活线，也没有反向约束。
+        同一天 20:21「正经 pve」、20:30「我吃完饭可以」两次补刀——都是「约玩法/报进度」，
+        本该 PASS；20:21 那条发出去 25 秒后群友回了「你闭嘴」。
+
+        现在两件事一起改：
+        1) 上下文走 `_compose_dialog`，和平常回复完全同一套（人格卡、L3 整层、L1 召回、
+           日记底色、黑话、情绪、生活线），不再是一个只会接梗的空壳；
+        2) 提示词先把「该不该闭嘴」问在前面，PASS 情形写全（收尾/私事/约时间/已有人接住），
+           并明说「拿不准就 PASS」。
+        出口同样过 `finalize_bubbles`（含思考链防漏）和 `_deecho_life`（防照抄生活线）。
         """
         if not settings.has_valid_api_key or not recent_history:
             return None
 
         transcript_lines = []
-        for item in recent_history[-8:]:
-            content = (item.get("content") or "").strip()
-            if content:
-                transcript_lines.append(f"[{item['sender']}]: {content}")
+        for item in recent_history[-6:]:
+            content = " ".join((item.get("content") or "").split())
+            if not content:
+                continue
+            # 她自己的话标 `[我]`：L2 判定也用这个标记。以前标成 `[大肥鱼]`，
+            # 模型会把自己的历史发言当成第三个人说的，于是接自己的茬、复读自己的话。
+            who = "我" if item.get("role") == "assistant" else (item.get("sender") or "群友")
+            transcript_lines.append(f"[{who}]: {content[:120]}")
         if len(transcript_lines) < 3:
             return None
-
         transcript = "\n".join(transcript_lines)
-        role_name, voice_hint, _ = _persona_voice_profile()
-        prompt = f"""你是潜伏在微信群里的「{settings.BOT_NAME}」（当前人设：{role_name}，{voice_hint}，当前饱食度 {status.hunger}/100）。
 
-下面是群友刚才的聊天记录（他们没有叫你）：
-{transcript}
-
-请你自行判断：这波聊天里有没有好笑、抽象、逆天、游戏/生活吐槽或适合接梗神补刀的点？
-- {_CHAT_LANGUAGE}
-- 如果纯粹只是发问号、约几点钟、无聊的机械打卡，请**只输出** `[PASS]`。
-- 只要有哪怕一点乐子或槽点，就果断以{voice_hint}冒泡补刀 **1~2 句**（简短自然、不要用 Markdown），并在末尾附带情绪标签 `[MOOD:happy]` / `[MOOD:smug]` / `[MOOD:shocked]` / `[MOOD:angry]` / `[MOOD:sleepy]` / `[MOOD:gaming]` / `[MOOD:love]` / `[MOOD:hungry]`。"""
+        dialog = self._compose_dialog(
+            sender=sender or "群友",
+            text=text or transcript_lines[-1],
+            status=status,
+            user_affinity=user_affinity or {},
+            recent_history=recent_history,
+            group_id=group_id,
+            # 补刀是「可能 PASS」的调用，不像正式回复那样有人等着。
+            # 全层 L3（今天实测 2851 条 ≈ 6 万 tk）拿来判一次 PASS 太贵；
+            # 人格卡/L1/日记/生活线/情绪一样不少，只是历史深度按场景收窄到 1.2 万 tk。
+            l3_budget_tokens=tuning.get_int("CHIME_L3_MAX_TOKENS", 12000),
+        )
+        messages: list[dict] = dialog["messages"]
+        instruction = (
+            "【这一波（你在旁边看着，没人叫你）】\n"
+            f"{transcript}\n\n"
+            "【任务：先判断该不该开口，再决定说什么】\n"
+            "这一步不做也可以：群里大部分时候不需要你。\n"
+            "只有同时满足下面三条才开口：\n"
+            "1) 这几句里有一件具体的事，而且真有个能接的点（能损一句、接个梗、补一句知道的信息）；\n"
+            "2) 你插进去不会打断别人的对答；\n"
+            "3) 你不开口也没人等你——这是凑热闹，不是答话。\n"
+            "下面这些一律只输出 `[PASS] 一句话理由`（理由 10 字内）：\n"
+            "- 话题已经收尾、正在道别、说晚安；\n"
+            "- 两个人在互相约时间、报进度、对行程（「我吃完饭可以」「几点上号」）；\n"
+            "- 只是问号、表情、打卡、复读；\n"
+            "- 已经有人替大家接住了，或有人正在替别人答；\n"
+            "- 在聊别人的私事、吵架、发牢骚等人安慰。\n"
+            "拿不准就 PASS。少说一句没人怪你，说错一句就是被喊「你闭嘴」。\n"
+            "【如果开口】\n"
+            "- 1 条为主，最多 2 条（用 || 分隔），15~35 字，短句、口语，别用 Markdown；\n"
+            "- 说你自己的反应，或补一个具体细节；别总结、别主持、别问「你们在聊啥」；\n"
+            "- 别重复你上面已经说过的话；别报时间、别报「我也刚吃完」这种没人问的进度；\n"
+            "- 末尾带情绪标签 [MOOD:happy] / [MOOD:smug] / [MOOD:shocked] / [MOOD:angry] / "
+            "[MOOD:sleepy] / [MOOD:gaming] / [MOOD:love] 之一。\n"
+            f"- {_CHAT_LANGUAGE}"
+        )
+        messages.append({"role": "user", "content": instruction})
+        self._attach_turn_context(messages, dialog["turn_context"])
 
         try:
-            resp = self._create(
-                [{"role": "user", "content": prompt}],
-                temperature=0.8,
-                max_tokens=160,
-            )
-            raw = (resp.choices[0].message.content or "").strip()
+            resp = self._create(messages, temperature=0.75, max_tokens=260)
+            choice = resp.choices[0]
+            raw = (choice.message.content or "").strip()
             tokens_used = getattr(resp.usage, "total_tokens", 0) or 0
-            if not raw or "[PASS]" in raw.upper():
+            head = raw.upper()
+            if not raw or head.startswith("[PASS]") or "[PASS]" in head[:20]:
+                logger.info("🌊 补刀判定 PASS（%s）｜这一波：%s", raw[:24] or "空", text[:30])
                 return None
-            cleaned, mood, sticker_caption, sticker_request = self._parse_mood(raw, "happy")
+            if getattr(choice, "finish_reason", None) not in (None, "stop"):
+                logger.warning(
+                    "✂️ 补刀回复被截断 finish_reason=%s（正文 %d 字，max_tokens=260）",
+                    getattr(choice, "finish_reason", None), len(raw),
+                )
+            mood_default = status.mood_tag if status is not None else "happy"
+            cleaned, mood, sticker_caption, sticker_request = self._parse_mood(raw, mood_default)
             if not cleaned:
                 return None
             bubbles = finalize_bubbles(cleaned, mood, has_image=bool(sticker_request))
+            # 现在生活线也进了补刀的上下文，照抄的风险和正常回复一样，得一起拦
+            if bubbles and dialog["life_note"]:
+                bubbles = self._deecho_life(
+                    bubbles, self._get_chat_client(), settings.DEEPSEEK_CHAT_MODEL,
+                    text or transcript_lines[-1], _persona_voice_profile()[1],
+                )
+            if not bubbles:
+                return None
             return BrainReply(
                 text="\n".join(bubbles),
                 bubbles=bubbles,
@@ -2343,6 +2473,10 @@ class DaFeiYuBrain:
         except Exception as exc:
             logger.warning("自主插嘴判断异常: %s", exc)
             return None
+
+    def judge_and_chime_in(self, recent_history: list[dict], status: PetStatus) -> BrainReply | None:
+        """旧签名，保留给还没升级的调用方（内部直接转 chime_in）。"""
+        return self.chime_in(status=status, recent_history=recent_history)
 
     def is_talking_to_or_about_me(
         self,

@@ -540,7 +540,9 @@ uvicorn.run(app, host=settings.WEB_HOST, port=settings.WEB_PORT)
 - `chat_history`：自增 id、group_id、sender、role、content、image_path、sticker_url、created_ts；
 - 等级阈值 `0/120/350/800/1600/3200`，称号从“小鱼苗”到“吞噬Token之神”；
 - 好感度称号：≥85 挚爱饲主、≥55 白饭金主、≥25 熟脸铲屎官、否则路过群友；
-- 自然衰减：每 30 分钟饱食度 -2、心情 -1，下限 5/15；
+- 自然衰减：每 30 分钟饱食度 -2（下限 5）；心情只回落到基线 60，不再随时间下滑（2026-12-13）；
+- 心情来源：`_MOOD_DELTA`（按她这轮情绪标签，angry -2 / sleepy -1 / love +4…）与生活线分享
+  （`pet_engine.nudge_mood`）。**饱食度不参与心情与开口**：`_infer_mood_tag` 只看心情值；
 - 聊天奖励：`hunger_delta + tokens_used//250`（上限 10）、`exp_delta + tokens_used//150`（上限 15）。
 
 优点：

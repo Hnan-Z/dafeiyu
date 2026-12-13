@@ -234,6 +234,21 @@ DISPATCH_ACKS = (
 # 反复提这件事。半小时够覆盖一轮追聊。
 DSH_DONE_NOTE_TTL_SEC = 1800
 
+# 这一轮的情绪标签给心情加多少分（2026-12-13）。
+# 以前是「happy 就 +3，其余一律 +1」——吵架、被呛、犯困也加分，心情只会涨。
+# 用户要求：心情只由「聊天内容」和「生活线」影响。所以这里按她自己这轮的情绪给分，
+# 负向的真的减；饱食度不再参与（见 pet_engine._infer_mood_tag）。
+_MOOD_DELTA = {
+    "happy": 3,
+    "love": 4,
+    "smug": 2,
+    "gaming": 2,
+    "shocked": 0,
+    "sleepy": -1,
+    "angry": -2,
+    "hungry": 0,
+}
+
 
 def _execute_confirmed_action(group_id: str, sender: str, item: dict) -> tuple[str, Path | None]:
     action_type = str(item.get("action_type") or "")
@@ -2655,7 +2670,7 @@ class DaFeiYuBotCore:
             tokens_used=brain_reply.tokens_used,
             had_image=brain_reply.used_vision,
             hunger_delta=5 if brain_reply.used_vision else 3,
-            mood_delta=3 if brain_reply.mood == "happy" else 1,
+            mood_delta=_MOOD_DELTA.get(brain_reply.mood, 1),
             exp_delta=12 if brain_reply.used_vision else 8,
             affinity_delta=3 if brain_reply.used_vision else 2,
         )
@@ -2722,8 +2737,19 @@ class DaFeiYuBotCore:
         self._last_proactive_ts[group_id] = now
 
         status = pet_engine.get_status()
-        recent = pet_engine.get_recent_history(group_id, limit=8)
-        chime = brain.judge_and_chime_in(recent, status)
+        # 和正常回复取同一份历史（2026-12-13）：以前只给 8 条裸文本，补刀等于蒙着眼睛接话。
+        if settings.L3_INJECT_ALL:
+            recent = pet_engine.list_history(group_id)
+        else:
+            recent = pet_engine.get_recent_history(group_id, limit=settings.L3_HISTORY_LIMIT + 2)
+        chime = brain.chime_in(
+            status=status,
+            recent_history=recent,
+            group_id=group_id,
+            sender=sender,
+            text=text,
+            user_affinity=pet_engine.get_user_affinity(group_id, sender),
+        )
         if chime is None:
             logger.info("🌊 热力达标但大脑判插不上嘴（PASS），本次热力已耗掉 60")
             return BotResponse(should_reply=False)
@@ -2733,7 +2759,7 @@ class DaFeiYuBotCore:
             user_name="群聊潜水",
             tokens_used=chime.tokens_used,
             hunger_delta=1,
-            mood_delta=2,
+            mood_delta=_MOOD_DELTA.get(chime.mood, 1),
             exp_delta=5,
             affinity_delta=0,
         )
@@ -3378,6 +3404,12 @@ class DaFeiYuBotCore:
                     content=text,
                     sticker_url=sticker_url,
                 )
+                # 生活线是「她今天过的日子」，讲完要真的留在心情上（2026-12-13）。
+                # 以前只换个贴纸，心情值跟生活线毫无关系，掉到 40 就永远是「犯困」。
+                try:
+                    pet_engine.nudge_mood(_MOOD_DELTA.get(mood, 2))
+                except Exception as exc:  # noqa: BLE001 - 加心情失败不该影响发送
+                    logger.warning("[%s] 生活线回写心情失败: %s", gid, exc)
             # 她自己发的这条也算「群里刚有动静」：否则下个心跳可能又判定安静而连着开新话题
             self._last_group_activity_ts[gid] = now
             self._last_bot_reply_ts[gid] = now

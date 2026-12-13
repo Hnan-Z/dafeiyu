@@ -13,6 +13,11 @@ from config import DATA_DIR
 DB_PATH = DATA_DIR / "dafeiyu.db"
 logger = logging.getLogger("dafeiyu.pet")
 
+# 心情的日常基线：没人在群里跟她说话时，心情会慢慢回到这里。
+# 2026-12-13 之前是每 30 分钟无条件 -1，一天没人理就掉到 15（=犯困），
+# 而「她今天心情怎么样」本该由生活线和聊天内容决定，不该由时间决定。
+_MOOD_BASELINE = 60
+
 _THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.I | re.S)
 _THINK_OPEN_RE = re.compile(r"<think\b[^>]*>", re.I)
 _THINK_ANY_RE = re.compile(r"</?(?:think|answer)\b[^>]*>", re.I)
@@ -196,7 +201,12 @@ class PetEngine:
             self._conn.commit()
 
     def _apply_natural_decay_locked(self) -> None:
-        """随时间自然消耗饱食度与心情（每 30 分钟掉 2 点饱食度、1 点心情）"""
+        """随时间自然消耗饱食度；心情只回落到日常基线，不再随时间往下掉。
+
+        2026-12-13：以前心情也是每 30 分钟 -1，一天没人说话就从 80 掉到 15，
+        `mood_tag` 变成 sleepy，贴纸和默认情绪都跟着「犯困」。
+        可「心情」应该是生活线和聊天内容的产物：时间只负责把过高的兴奋带回来。
+        """
         cur = self._conn.cursor()
         row = cur.execute("SELECT * FROM pet_state WHERE id = 1").fetchone()
         now = time.time()
@@ -204,7 +214,9 @@ class PetEngine:
         steps = int(elapsed_min // 30)
         if steps > 0:
             new_hunger = max(5, row["hunger"] - steps * 2)
-            new_mood = max(15, row["mood"] - steps * 1)
+            new_mood = row["mood"]
+            if new_mood > _MOOD_BASELINE:
+                new_mood = max(_MOOD_BASELINE, new_mood - steps)
             cur.execute(
                 "UPDATE pet_state SET hunger = ?, mood = ?, last_decay_ts = ? WHERE id = 1",
                 (new_hunger, new_mood, now),
@@ -212,13 +224,33 @@ class PetEngine:
             self._conn.commit()
 
     def _infer_mood_tag(self, hunger: int, mood: int) -> str:
-        if hunger <= 25:
-            return "hungry"
+        """心情标签只看心情值，饱食度不再参与（2026-12-13）。
+
+        以前 `hunger <= 25` 直接盖成 "hungry"，优先级比心情还高：只要没被投喂，
+        模型没标情绪时默认就是「饿」→ 贴纸选饿 → 情绪状态机再记一笔「饿 = 心情 -0.1」，
+        下一轮的语气描述就带上了没来由的烦躁。用户要求：心情只由生活线和聊天内容决定。
+        `hunger` 参数保留，是为了不改两个调用点（状态面板仍然自己展示饱食度）。
+        """
         if mood >= 75:
             return "happy"
         if mood <= 40:
             return "sleepy"
         return "happy"
+
+    def nudge_mood(self, delta: int) -> int:
+        """按「聊天内容 / 生活线」微调心情值，不动饱食度、不加经验、不算一次互动。
+
+        生活线讲完一段（`daily_life.compose` 里模型给的那个 mood）就走这里，
+        这样她今天过的日子才会真的体现在心情上，而不是只换个贴纸。
+        """
+        with self._lock:
+            self._apply_natural_decay_locked()
+            row = self._conn.execute("SELECT mood FROM pet_state WHERE id = 1").fetchone()
+            new_mood = max(0, min(100, int(row["mood"]) + int(delta)))
+            if new_mood != int(row["mood"]):
+                self._conn.execute("UPDATE pet_state SET mood = ? WHERE id = 1", (new_mood,))
+                self._conn.commit()
+            return new_mood
 
     def get_status(self) -> PetStatus:
         with self._lock:
