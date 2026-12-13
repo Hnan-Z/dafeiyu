@@ -772,6 +772,8 @@ class WxAutoAdapter:
             # 就是这样：群友问「必须一句话憋好久才说吗」，她 4.8 分钟后才接上（去抖队列排队等
             # 这个循环），而全程日志里一行都没有。慢一次就把间隔退到 4 倍，免得连着重演。
             git_poll_sec = float(settings.AUTO_GIT_POLL_SEC)
+            # 远程探测的后台任务：{"thread": Thread|None, "result": (耗时, 有新提交?, 说明)|None}
+            _git_probe: dict[str, object] = {"thread": None, "result": None}
             prev_tick = 0.0
             _stage = "启动"
             while not self._stop_event.is_set():
@@ -933,15 +935,29 @@ class WxAutoAdapter:
 
                 _stage = "3 远程检查"
                 # 3. 定期检测 GitHub 是否有新提交（推送即自动拉取 + 语法校验 + 重启）
-                if settings.AUTO_GIT_UPDATE and (now_loop - last_git_check) >= git_poll_sec:
-                    last_git_check = now_loop
-                    _t_git = time.time()
-                    try:
-                        has_update, update_info = check_remote_update()
-                        if has_update:
-                            logger.info("🛰️ 检测到远程新提交: %s", update_info)
+                # 2026-12-13：`git fetch` 挪到后台线程。GitHub 连不通时一次 fetch 要 20~300 秒
+                # （git 子进程被 kill 后 pipe 还被孙进程占着，subprocess 的 timeout 都不一定生效），
+                # 而它以前跑在 1 秒巡检的同一线程里 —— 当晚 19 次共丢 23 分钟听力，
+                # 21:05/22:31/22:46 三次整整 301 秒，去抖、发送、定时任务全排在后面。
+                # 现在巡检只负责「发一趟 / 取结果」，拉取+重启这种一次性动作仍留在主线程。
+                if settings.AUTO_GIT_UPDATE and _git_probe.get("result") is not None:
+                    _spent_git, has_update, update_info = _git_probe.pop("result")
+                    last_git_check = now_loop  # 刚消费完，别立刻又发一趟
+                    # 这一趟花多久决定下一趟隔多久：连不上 GitHub 时别每 60 秒再赌一次
+                    if _spent_git > 20.0:
+                        git_poll_sec = min(600.0, max(120.0, float(settings.AUTO_GIT_POLL_SEC) * 4))
+                        logger.warning(
+                            "🛰️ 远程检查这趟花了 %.0fs（GitHub 多半连不通），间隔退避到 %.0fs，"
+                            "这段在后台跑，巡检没被拖住",
+                            _spent_git, git_poll_sec,
+                        )
+                    elif _spent_git < 10.0:
+                        git_poll_sec = float(settings.AUTO_GIT_POLL_SEC)
+                    if has_update:
+                        logger.info("🛰️ 检测到远程新提交: %s", update_info)
+                        first_group = self.groups[0] if self.groups else ""
+                        try:
                             ok_pull, pull_detail = git_pull_and_check()
-                            first_group = self.groups[0] if self.groups else ""
                             if ok_pull:
                                 pre_notice = f"🛰️ 检测到 Git 新提交（{update_info}），代码校验通过，即将重启更新..."
                                 if first_group and settings.RESTART_NOTICE_ON:
@@ -961,18 +977,27 @@ class WxAutoAdapter:
                                         first_group,
                                         "发送回滚告警",
                                     )
-                    except Exception as exc:
-                        logger.warning("自动检测 Git 更新异常: %s", exc)
-                    # 这一趟花多久决定下一趟隔多久：连不上 GitHub 时别每 60 秒再赌一次
-                    _spent_git = time.time() - _t_git
-                    if _spent_git > 20.0:
-                        git_poll_sec = min(600.0, max(120.0, float(settings.AUTO_GIT_POLL_SEC) * 4))
-                        logger.warning(
-                            "🛰️ 远程检查这趟花了 %.0fs（GitHub 多半连不通），间隔退避到 %.0fs，别把 1 秒巡检拖住",
-                            _spent_git, git_poll_sec,
+                        except Exception as exc:
+                            logger.warning("自动拉取 Git 更新异常: %s", exc)
+                elif settings.AUTO_GIT_UPDATE and (now_loop - last_git_check) >= git_poll_sec:
+                    _probe = _git_probe.get("thread")
+                    if (_probe is None or not _probe.is_alive()) and _git_probe.get("result") is None:
+                        last_git_check = now_loop
+                        _t_git = time.time()
+
+                        def _git_probe_worker() -> None:
+                            _h, _i = False, ""
+                            try:
+                                _h, _i = check_remote_update()
+                            except Exception as _exc:  # noqa: BLE001 - 后台线程不能把异常抛给巡检
+                                _i = f"探测异常: {_exc}"
+                            _git_probe["result"] = (time.time() - _t_git, _h, _i)
+
+                        _probe = threading.Thread(
+                            target=_git_probe_worker, name="git-probe", daemon=True
                         )
-                    elif _spent_git < 10.0:
-                        git_poll_sec = float(settings.AUTO_GIT_POLL_SEC)
+                        _git_probe["thread"] = _probe
+                        _probe.start()
 
                 _stage = "4 后台任务投递"
                 # 4. 每 5 秒检查并投递已完成的后台 DSH 任务结果
@@ -1103,6 +1128,10 @@ class WxAutoAdapter:
                                 logger.warning("DSH 结果写入 L3 失败: %s", hist_exc)
                     except Exception as exc:
                         logger.warning("检查并投递 DSH 后台任务异常: %s", exc)
+
+                # 把「当前阶段」清掉：不清的话，若卡在更早的段（12-13 是「3 远程检查」），
+                # 告警会把锅甩给本段跑完后留下的最后一个阶段名，日志永远指向「4 后台任务投递」。
+                _stage = "本轮各段已跑完（等下一轮）"
 
             if hasattr(wx, "StopListening"):
                 wx.StopListening()
