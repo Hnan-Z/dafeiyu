@@ -157,8 +157,9 @@ def humanize_job_announcement(text: str, limit: int = 120) -> str:
         if len(out) + len(part) > limit:
             break
         out += part
-        if len(out) >= max(40, limit // 2):
-            break
+        # 2026-12-15：原来这里凑够 limit//2（60 字）就停，把模型写好的第 2、3 条短气泡
+        # 整句丢掉（19:56 派活搜配装那轮 3 条 67/42/29 字，只发了第 1 条，手柄/串流方案没了）。
+        # 现在只在会超出 limit 时停，句子本身仍受上限保护，不会回到 575 字长段。
     out = out.strip().rstrip("，、；： ")
     if not out:
         return body[: limit - 1].rstrip("，、；： ") + "…"
