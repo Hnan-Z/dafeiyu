@@ -747,6 +747,28 @@ def is_undecodable_image(image_path: Path) -> bool:
         return False
 
 
+# 纯图判定的提示词会原样被模型吐回来（2026-12-18 20:23 那张：智谱返回 1269 字，
+# 从头到尾是「这张图是群友…当时群里在聊…先看清图…只写YES或NO」，结果被当成图片摘要
+# 写进历史，409 字里半截是提示词，还靠里面的「拿不准就写 NO」蒙对了结论）。
+# 认出这种回声就当没看成，走原生视觉回退，别把提示词当她的记忆。
+_IMAGE_PROMPT_ECHO_TELLS = (
+    "先看清图",
+    "只写YES或NO",
+    "只写 YES 或 NO",
+    "不要多余内容、不要解释",
+    "第一行：这张图是什么",
+    "拿不准就写NO",
+    "拿不准就写 NO",
+)
+
+
+def _looks_like_image_prompt_echo(text: str) -> bool:
+    compact = re.sub(r"\s+", "", text or "")
+    if not compact:
+        return False
+    return any(re.sub(r"\s+", "", tell) in compact for tell in _IMAGE_PROMPT_ECHO_TELLS)
+
+
 _THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.I | re.S)
 _THINK_OPEN_RE = re.compile(r"<think\b[^>]*>", re.I)
 _THINK_ANY_RE = re.compile(r"</?(?:think|answer)\b[^>]*>", re.I)
@@ -1386,6 +1408,9 @@ class DaFeiYuBrain:
             "拿不准就写 NO。"
         )
         raw = _inspect_image_with_zhipu(image_path, prompt=prompt) or ""
+        if raw and _looks_like_image_prompt_echo(raw):
+            logger.warning("🙈 纯图判定：识图把提示词原文吐回来了（%d 字），当没看成处理", len(raw))
+            raw = ""
         if not raw and settings.has_valid_api_key:
             # 以前智谱一超时就直接「识图没结果」：图她压根没看见，摘要也落不了库，
             # 历史里只剩空的 content（2026-12-04 18:41 那张夸克下载截图就是这样，
@@ -1412,6 +1437,9 @@ class DaFeiYuBrain:
                     logger.info("👁️ 纯图判定：智谱没看成，改用 DeepSeek 原生视觉 (%d字)", len(body))
             except Exception as exc:
                 logger.warning("纯图判定的原生视觉回退也失败: %s", exc)
+        if raw and _looks_like_image_prompt_echo(raw):
+            logger.warning("🙈 纯图判定：回退的原生视觉也把提示词吐回来了（%d 字），按没看成处理", len(raw))
+            raw = ""
         if not raw:
             logger.info("🙈 纯图判定：智谱和原生视觉都没看成这张图（%s），按没话说处理", image_path.name)
             return False, "", "识图没结果"
