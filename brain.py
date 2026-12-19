@@ -762,6 +762,28 @@ _IMAGE_PROMPT_ECHO_TELLS = (
 )
 
 
+_EMPTY_VISION_FIELD_RE = re.compile(r"[；;，,、]?\s*[^；;，,。！？：:\s]{1,10}\s*[：:]\s*未见")
+
+
+def _strip_empty_vision_fields(text: str) -> str:
+    """剪掉「标题：未见；正文：未见…」这种逐项空字段垃圾，只留真正看到的描述。
+
+    2026-12-19 14:37 一张纯白图被写成 137 字、15 个「字段：未见」——提示词里的字段名
+    被模型当成必填模板，空白图反而比正常截图还长。≥3 个空字段才动手，正常摘要不碰。
+    """
+    if not text:
+        return text
+    if len(_EMPTY_VISION_FIELD_RE.findall(text)) < 3:
+        return text
+    out = _EMPTY_VISION_FIELD_RE.sub("", text)
+    out = re.sub(r"[；;，,、]+(?=[。！？]|$)", "", out)
+    out = re.sub(r"([。！？])\1+", r"\1", out)
+    out = re.sub(r"\s{2,}", " ", out).strip(" ；;，,、")
+    if len(re.sub(r"\s+", "", out)) < 12:
+        return "图片几乎是空白，没有可辨认的文字或画面。"
+    return out
+
+
 def _looks_like_image_prompt_echo(text: str) -> bool:
     compact = re.sub(r"\s+", "", text or "")
     if not compact:
@@ -1299,13 +1321,15 @@ class DaFeiYuBrain:
         ask = (
             "请客观描述这张图片，给后面的对话当资料用。要求：\n"
             "1. 先一句话说清这是什么（谁/什么场景/什么界面）；\n"
-            "2. 再照抄图里看得到的字和数：标题、正文、名单、型号、配置、版本号、价格、日期、数量、"
-            "按钮上的字都原样抄下来；截图、准考证、清单、商品页、表格尤其要逐项抄全，"
-            "别归纳成「若干」「等配置」，也别只抄一半；\n"
-            "3. **图里没有的东西一个字都别写**：不要为了凑格式写「型号：未见 CPU：未见 价格：未见」这种空行，"
-            "普通照片、场景照、游戏截图只描述眼睛看到的；\n"
-            "4. 只有「该有的关键信息被挡住、糊掉」时才写「未见」，别拿「未见」当占位；\n"
-            "5. 长度跟着内容走：普通照片 1~2 句，文字多的截图可以写到 200 字，宁多抄别漏。"
+            "2. 图里有文字、数字、型号、配置、版本号、价格、日期、数量、按钮文字，就原样照抄；"
+            "截图、表格、清单、公告尤其要逐项抄全，别归纳成「若干」「等信息」，"
+            "也别只写「显示……内容」这种空话；\n"
+            "3. 直接写成通顺的短段落，不要列清单，也不要把没看到的项目逐条写出来；"
+            "图里没有的东西一个字都别写；\n"
+            "4. 只有确实被挡住、糊掉、看不清的才写「未见」，别拿「未见」当占位；\n"
+            "5. 如果图几乎是空白或确实没有可辨认的文字/画面，只写一句"
+            "「图片几乎是空白，没有可辨认的文字或画面」，不要逐项罗列空字段；\n"
+            "6. 长度跟着内容走：普通照片 1~2 句，文字多的截图可以写到 200 字，宁多抄别漏。"
         )
         if question:
             ask += (
@@ -1361,6 +1385,7 @@ class DaFeiYuBrain:
                 logger.warning("原生视觉补图片摘要也失败: %s", exc)
         if not desc:
             return None
+        desc = _strip_empty_vision_fields(desc)
         cap = tuning.get_int("IMAGE_CAPTION_CHARS", 400)
         return re.sub(r"\s+", " ", desc).strip()[:cap]
 
@@ -1455,7 +1480,7 @@ class DaFeiYuBrain:
         summary = re.sub(r"\s+", " ", (flat[: last.start()] + " " + flat[last.end() :])).strip()
         # 结论后面可能跟了一句理由（「YES 因为有猫」），留着也只是噪声，一起切掉
         summary = re.sub(r"^[\s，。、；:：,.;-]+", "", summary)
-        summary = re.sub(r"[*`#]+", "", summary)[:_caption_cap()]
+        summary = _strip_empty_vision_fields(re.sub(r"[*`#]+", "", summary))[:_caption_cap()]
         ok = verdict == "YES"
         logger.info(
             "%s 纯图判定 [%s] %s｜%s",
