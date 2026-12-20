@@ -351,6 +351,8 @@ class DaFeiYuBotCore:
         # 19:45:58「今晚有人吗」算出来的冷场只有 676 秒 < TOPIC_GAP_SEC(900)，
         # 兴趣判定门都没进——群里明明安静了半小时，是她自己的播报把静音计时清零了。
         # 兴趣判定只认人的动静，所以单独记一份。
+        # 2026-12-20 起只由「像样的人话」（过 _topic_probe_ok）推进，短搭话/纯图不推进，
+        # 见 handle_message 里的说明；它是 L2.5 冷场间隔的锚点。
         self._last_human_ts: dict[str, float] = {}
         # L2.5 冷场重开话题的「兴趣判定」：只靠 TOPIC_GAP_SEC 控频，不再有同群冷却/日上限
         # L2/L2.5 去抖队列：群里连续发言时先挂起，等停顿够久再判定（适配器每秒 pop 一次）
@@ -749,11 +751,18 @@ class DaFeiYuBotCore:
         r"玩(啥|什么|会儿|一会)|在玩|开一局|来一把|打一把|"
         # 2026-12-12：20:58~21:00 三个人连着问「没人玩吗」（4 个字）全被同一道闸挡掉，
         # 她一个字没接，21:03 群友自己点了开始。找人开局的话再短也是话题。
-        r"没人(玩|打|来|上)|有人(玩|打|来|上)|玩不玩|打不打|还(缺|差)|差(一|个)|来个人)",
+        r"没人(玩|打|来|上)|有人(玩|打|来|上)|玩不玩|打不打|还(缺|差)|差(一|个)|来个人)|"
         # 2026-12-16 15:10「晚上怎么说」只有 5 个字，只写了「今晚」没写「晚上」，整轮晚间组局
         # （15:10~15:28 都在问打不打）她一次没进判定、一字没出。
+        # 2026-12-20 13:46「3点怎么说」、10:31「下午怎么说」「能玩不」定时间的喊话同样漏掉；
+        # 只认具体时刻/时段 + 怎么说/咋说，不裸匹配「怎么说」以免把普通问句放进来。
+        r"能玩不|能打不|(下午|上午|中午|晚上|今晚|(?:[0-9]{1,2}|[一二两三四五六七八九十]{1,3})点)(怎么说|咋说)",
         re.I,
     )
+    # 短约局句只放宽长度闸门，冷场间隔仍要像样：群里安静满 5 分钟就算一次「重开话题」，
+    # 不必等满 TOPIC_GAP_SEC（默认 10 分钟）—— 否则她说「看你们几点凑齐」后，群里 8 分钟后
+    # 敲定「3点怎么说」时既过了 L2 的 150 秒追认窗、又差 2 分钟进不了 L2.5（12-20 13:46）。
+    _SHORT_CALL_MIN_GAP_SEC = 300
 
     @staticmethod
     def _topic_probe_ok(text: str) -> bool:
@@ -805,8 +814,13 @@ class DaFeiYuBotCore:
             return False, ""
 
         gap = now - prev_activity_ts
-        if gap < tuning.get_int("TOPIC_GAP_SEC", settings.TOPIC_GAP_SEC):
-            return False, ""
+        min_gap = tuning.get_int("TOPIC_GAP_SEC", settings.TOPIC_GAP_SEC)
+        if gap < min_gap:
+            # 喊人开局的短话（「3点怎么说」「能玩不」）是群里在定时间，别因为距上一句
+            # 才几分钟就被整段 10 分钟冷场门槛挡掉；安静满 5 分钟就放过这一次。
+            short_call = bool(DaFeiYuBotCore._SHORT_CALL_RE.search((text or "").strip()))
+            if not (short_call and gap >= DaFeiYuBotCore._SHORT_CALL_MIN_GAP_SEC):
+                return False, ""
 
         gap_desc = f"约 {int(gap // 3600)} 小时" if gap >= 3600 else f"约 {int(gap // 60)} 分钟"
         return True, gap_desc
@@ -1992,7 +2006,11 @@ class DaFeiYuBotCore:
         self._last_group_activity_ts[group_id] = now
         # 兴趣判定看人的动静（她自己的简报不算），见 __init__ 里 _last_human_ts 的说明
         prev_human_ts = self._last_human_ts.get(group_id) or prev_activity_ts
-        self._last_human_ts[group_id] = now
+        # 只有「像样的人话」才推进冷场基线：4 个字的「我在睡觉」或一张没配文的图会把
+        # 20 分钟 / 1 小时的冷场机会白白吃掉，紧接着真正开话题的那句（13:38「昨天nong电脑
+        # 弄到四点多」、17:31「输液[捂脸]」）再来时 gap 已被清零，L2.5 永远轮不到（12-20）。
+        if clean_text and self._topic_probe_ok(clean_text):
+            self._last_human_ts[group_id] = now
         if clean_text:
             emotion_sm.on_user_message(group_id, clean_text)
         if clean_text or image_path:
