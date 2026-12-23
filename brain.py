@@ -1444,9 +1444,13 @@ class DaFeiYuBrain:
             # 只在她没看成的时候多花一次便宜的视觉描述。
             try:
                 data_url = _encode_image_data_url(image_path)
-                resp = self._get_vision_client().chat.completions.create(
-                    model=settings.DEEPSEEK_VISION_MODEL,
-                    messages=[
+                # deepseek-flash 是带思考的模型，reasoning 和正文共用 max_tokens。
+                # summarize_image 12-06 就改成了「先关思考、不认再抬到 1800」，这里一直还是
+                # 裸 create(max_tokens=700)：12-23 10:39 智谱把提示词吐回来走回退时，
+                # 4 秒后静默落成「都没看成」，连一行警告都没有 —— token 全被思考吃光了。
+                vparams: dict = {
+                    "model": settings.DEEPSEEK_VISION_MODEL,
+                    "messages": [
                         {
                             "role": "user",
                             "content": [
@@ -1455,12 +1459,31 @@ class DaFeiYuBrain:
                             ],
                         }
                     ],
-                    max_tokens=700,
-                )
+                    "max_tokens": 700,
+                }
+                resp = None
+                if self._thinking_off_supported:
+                    try:
+                        resp = self._get_vision_client().chat.completions.create(
+                            **vparams, extra_body={"thinking": {"type": "disabled"}}
+                        )
+                    except Exception as exc:
+                        if not _looks_like_param_rejection(exc):
+                            raise
+                        self._thinking_off_supported = False
+                        logger.warning("视觉网关不支持关闭思考，已降级为加大 max_tokens: %s", exc)
+                if resp is None:
+                    vparams["max_tokens"] = 1800
+                    resp = self._get_vision_client().chat.completions.create(**vparams)
                 body = " ".join(strip_think(resp.choices[0].message.content or "").split()).strip()
                 if body:
                     raw = body
                     logger.info("👁️ 纯图判定：智谱没看成，改用 DeepSeek 原生视觉 (%d字)", len(body))
+                else:
+                    logger.warning(
+                        "🙈 纯图判定的原生视觉回退返回空正文（finish_reason=%s）",
+                        getattr(resp.choices[0], "finish_reason", "?"),
+                    )
             except Exception as exc:
                 logger.warning("纯图判定的原生视觉回退也失败: %s", exc)
         if raw and _looks_like_image_prompt_echo(raw):
@@ -2796,6 +2819,7 @@ class DaFeiYuBrain:
         gap_desc: str = "",
         at_others: bool = False,
         multi_speaker: bool = False,
+        allow_short: bool = False,
     ) -> str:
         """
         L2.5 冷场重启话题的「兴趣雷达」（轻量判定，只输出一行结论）。
@@ -2815,12 +2839,15 @@ class DaFeiYuBrain:
         multi_speaker=True 表示 text 是这一波多人接话的合并探针（每行 `[昵称]: 内容`），
         此时不能沿用「[sender] 重新开口说」的说法，否则会把几个人的话当成一个人说的。
 
+        allow_short=True 表示调用方（bot_core._SHORT_CALL_RE）已确认这是喊人开局的短话
+        （「上号」「怎么说」「打没」这类两三个字）——不再被下面的 4 字下限挡掉。
+
         返回：她想说的那个点（非空字符串）表示值得接话；空字符串表示不接话。
         """
         if not settings.has_valid_api_key:
             return ""
         body = (text or "").strip()
-        if len(body) < 4:
+        if not body or (len(body) < 4 and not allow_short):
             return ""
 
         ctx_lines: list[str] = []

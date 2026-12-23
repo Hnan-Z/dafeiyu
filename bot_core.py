@@ -861,6 +861,10 @@ class DaFeiYuBotCore:
         if merged_lines:
             recent = [m for m in recent if (m.get("content") or "").strip() not in merged_lines]
 
+        # 12-23：短约局词（「上号」「怎么说」「玩没」）过了 _interest_gate 也会被
+        # judge_topic_interest 的 <4 字下限直接吞掉（记了 l2_5 调用却没调模型、也没日志），
+        # 这里把白名单命中的短话放行进去，让判定器按兴趣区打分。
+        allow_short = bool(DaFeiYuBotCore._SHORT_CALL_RE.search(body))
         angle = brain.judge_topic_interest(
             sender=sender,
             text=body,
@@ -868,6 +872,7 @@ class DaFeiYuBotCore:
             gap_desc=gap_desc,
             at_others="@" in body,
             multi_speaker=multi_speaker,
+            allow_short=allow_short,
         )
         metrics.record("l2_5", group_id, bool(angle))
         if not angle:
