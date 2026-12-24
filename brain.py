@@ -903,18 +903,31 @@ def _persona_voice_profile() -> tuple[str, str, str]:
 # 偶发就会顺着旧口吻补一个尾字——所以在出口兜一层，保证发出去的一定干净。
 _PERSONA_LEAK_WORDS = ("塔菲", "喵")
 _DUP_PUNCT_RE = re.compile(r"([，。！？、~～]{1})\1+")
+# 2026-12-24 17:57 她把 `[JWZ]` 原样发进群（「那我先干等着呗[JWZ]这排面…[JWZ]」）：探针里的
+# `[昵称]:` 前缀和情绪标注都是内部格式，不是群里的话，模型偶尔照着写进正文。这里只剥
+# 「纯英文/数字的名字」和写错情绪的 `[MOOD:xxx]`（旧名/拼错时 MOOD_TAG_PATTERN 认不出，
+# 会原样漏出去）；中文方括号（如群友的 `[捂脸]`）一律不动，Markdown 链接 `[label](url)` 也放过。
+_BRACKET_TAG_LEAK_RE = re.compile(
+    r"\[(?:[A-Za-z][A-Za-z0-9_.\-]{0,19}|(?:MOOD|NM|情绪)\s*[:：][^\]]{1,24})\](?!\()",
+    re.IGNORECASE,
+)
 
 
 def _strip_persona_leaks(text: str) -> str:
-    """把「喵／塔菲」这类串戏词从最终回复里删掉（幂等）。"""
+    """把「喵／塔菲」串戏词和漏出的 `[昵称]`/`[MOOD:xxx]` 标记从最终回复里删掉（幂等）。"""
     if not text:
         return text
+    original = text
     out = text
+    tags = _BRACKET_TAG_LEAK_RE.findall(out)
+    if tags:
+        logger.info("🧹 剥掉漏出的方括号标记：%s", " ".join(tags[:4]))
+        out = _BRACKET_TAG_LEAK_RE.sub("", out)
     for word in _PERSONA_LEAK_WORDS:
         if word in out:
             logger.info("🧹 清理人设串戏词「%s」：%s", word, out[:60])
             out = out.replace(word, "")
-    if out == text:
+    if out == original:
         return text
     out = _DUP_PUNCT_RE.sub(r"\1", out)
     # 删词后可能留下「，，」「～。」这种尾巴，按气泡逐条收个尾
