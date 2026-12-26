@@ -2070,6 +2070,9 @@ class DaFeiYuBotCore:
                         "IMAGE_REPLY_PROB", settings.AUTO_ROAST_IMAGE_PROB
                     )
                     if random.random() >= image_reply_prob:
+                        logger.info(
+                            "🎬 纯图没抽中（概率 %.2f），这轮不接，只留摘要", image_reply_prob
+                        )
                         self._caption_image_async(group_id, image_path)
                         return BotResponse(should_reply=False)
                     ok, vision_note, why = self._worth_roasting_image(

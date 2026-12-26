@@ -784,6 +784,53 @@ def _strip_empty_vision_fields(text: str) -> str:
     return out
 
 
+_NEG_VISION_TELL_RE = re.compile(
+    r"(?:无可见|无可辨认|无可识别|无任何文字|无文字|无信息|没有可辨认|没有可见|没有文字|"
+    r"没有任何(?:可辨认|可见)?的?文字|没有显示|未显示|未出现|未见(?:可读|可辨认)?文字|"
+    r"也无|均无|不含(?:文字|任何))"
+)
+_NEG_VISION_NOUN_RE = re.compile(
+    r"(?:文字|数字|字母|英文|中文|金额|价格|型号|配置|版本号|日期|时间|数量|按钮|标题|正文|"
+    r"名单|表格|清单|公告|截图|二维码|水印|信息|内容|画面|图标)"
+)
+
+
+def _strip_negative_vision_sentences(text: str) -> str:
+    """剪掉「图内无可见的文字、数字、型号…也无截图/表格/清单…」这类纯否定清单句。
+
+    2026-12-26 15:09 楼道扶手照：智谱 106 字摘要里 45 字是「图内无可见的文字、数字、
+    型号、配置、版本号、价格、日期、数量、按钮文字等内容，也无截图、表格、清单、公告
+    等信息，图片中没有可辨认的文字或画面」——提示词写了「图里没有的一个字都别写」，
+    但模型偶尔仍按旧模板填空。只剪掉整句都在列「没什么」的句子；带具体否定的正常描述
+    （如「其余文字模糊未见」「图里没有别人」）不动。剪空了就退回空白图那句。
+    """
+    if not text:
+        return text
+    parts = [p for p in re.split(r"(?<=[。！？!?])", text) if p.strip()]
+    kept = []
+    dropped = False
+    for part in parts:
+        tells = len(_NEG_VISION_TELL_RE.findall(part))
+        nouns = len(set(_NEG_VISION_NOUN_RE.findall(part)))
+        if not (tells >= 1 and (nouns >= 4 or (tells >= 2 and nouns >= 2))):
+            kept.append(part)
+            continue
+        dropped = True
+        # 同一句里前半截若是正常描述（「这是一张楼梯照片，图内无可见的…」），只剪否定尾巴
+        m = _NEG_VISION_TELL_RE.search(part)
+        prefix = part[: m.start()] if m else ""
+        cut = max(prefix.rfind("，"), prefix.rfind(","), prefix.rfind("；"), prefix.rfind(";"))
+        head = prefix[:cut].strip() if cut > 0 else ""
+        if len(re.sub(r"\s+", "", head)) >= 8 and not _NEG_VISION_TELL_RE.search(head):
+            kept.append(head + "。")
+    if not dropped:
+        return text
+    out = re.sub(r"\s{2,}", " ", "".join(kept)).strip()
+    if len(re.sub(r"\s+", "", out)) < 8:
+        return "图片几乎是空白，没有可辨认的文字或画面。"
+    return out
+
+
 def _looks_like_image_prompt_echo(text: str) -> bool:
     compact = re.sub(r"\s+", "", text or "")
     if not compact:
@@ -1398,7 +1445,7 @@ class DaFeiYuBrain:
                 logger.warning("原生视觉补图片摘要也失败: %s", exc)
         if not desc:
             return None
-        desc = _strip_empty_vision_fields(desc)
+        desc = _strip_negative_vision_sentences(_strip_empty_vision_fields(desc))
         cap = tuning.get_int("IMAGE_CAPTION_CHARS", 400)
         return re.sub(r"\s+", " ", desc).strip()[:cap]
 
@@ -1517,7 +1564,8 @@ class DaFeiYuBrain:
         summary = re.sub(r"\s+", " ", (flat[: last.start()] + " " + flat[last.end() :])).strip()
         # 结论后面可能跟了一句理由（「YES 因为有猫」），留着也只是噪声，一起切掉
         summary = re.sub(r"^[\s，。、；:：,.;-]+", "", summary)
-        summary = _strip_empty_vision_fields(re.sub(r"[*`#]+", "", summary))[:_caption_cap()]
+        summary = _strip_empty_vision_fields(re.sub(r"[*`#]+", "", summary))
+        summary = _strip_negative_vision_sentences(summary)[:_caption_cap()]
         ok = verdict == "YES"
         logger.info(
             "%s 纯图判定 [%s] %s｜%s",
